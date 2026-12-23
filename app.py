@@ -13,12 +13,13 @@ from datetime import datetime
 from functools import wraps
 from pathlib import Path
 
-from flask import (Flask, jsonify, redirect, render_template, request, send_file, session,
-                   url_for)
+from flask import (Flask, has_request_context, jsonify, redirect, render_template, request,
+                   send_file, session, url_for)
 from markupsafe import escape
 
 import compliance
 import github_scan
+import learning
 import report
 import reviewer
 import tester
@@ -26,7 +27,7 @@ import users
 
 # ======== The tool's name: change it here and it changes everywhere ========
 # (login page, page header, browser tab and the PDF report)
-APP_NAME = "Code Review Tool"
+APP_NAME = "ReviewPilot"
 
 # ======== Which AI does the reviewing? =====================================
 #   "claude" = Claude, through Claude Code (best; uses your Claude plan's limit)
@@ -126,6 +127,14 @@ def save_prompt(record: dict) -> None:
 
 
 reviewer.prompt_logger = save_prompt
+
+
+def _logged_in_user() -> str:
+    """The logged-in user's name, for the learning layer ('' outside a request)."""
+    return session.get("user", "") if has_request_context() else ""
+
+
+reviewer.current_user = _logged_in_user
 
 
 def read_prompt_log(username: str, since: float = 0) -> list[dict]:
@@ -341,19 +350,32 @@ def compliance_repo_page(group_id):
                            s=_repo_check_summary(session["user"], group))
 
 
+LEARNING_SKILL = learning.SKILL_FILE.name   # "learning-skill.md", linked from the main skill
+
+
 @app.get("/skills/<name>")
 @login_required
 def view_skill(name):
     """Show one skill file (only the skill files that are in use), with its links
-    to the other skill files clickable, so the main skill's tag opens the linked file."""
+    to the other skill files clickable, so the main skill's tag opens the linked file.
+    The learning skill is linked from the main skill but is not a compliance skill,
+    so it is shown here without being loaded as compliance rules."""
     try:
-        text = compliance.skill_text(name)
         skills = compliance.load_skills()
+        if name == LEARNING_SKILL:
+            text = learning.skill_text()
+            if not text:
+                raise compliance.SkillError(f"Skill file not found: skills/{name}")
+        else:
+            text = compliance.skill_text(name)
     except compliance.SkillError as e:
         return str(e), 404, {"Content-Type": "text/plain; charset=utf-8"}
     if request.args.get("raw"):
         return text, 200, {"Content-Type": "text/plain; charset=utf-8"}
-    names = {s["name"] for s in skills}
+    tabs = [{"name": s["name"], "title": s["title"]} for s in skills]
+    if learning.skill_text():
+        tabs.append({"name": LEARNING_SKILL, "title": "Learning layer"})
+    names = {t["name"] for t in tabs}
 
     def link(match: re.Match) -> str:
         label, target = match.group(1), match.group(2)
@@ -374,7 +396,7 @@ def view_skill(name):
     html = re.sub(r"\[([^\]\n]+)\]\(([^)\s]+)\)", link, str(escape(text)))
     html = re.sub(r"(?m)^## (.+)$", anchor, html)
     return render_template("skill.html", username=session["user"], name=name, skill_html=html,
-                           skills=[{"name": s["name"], "title": s["title"]} for s in skills])
+                           skills=tabs)
 
 
 # ---------------- Login / sign up ----------------
@@ -431,10 +453,13 @@ def review():
     if len(code) > MAX_CODE_CHARS:
         return jsonify(error="That code is too long. Review one module at a time."), 400
     try:
-        result = reviewer.review_code(code, data.get("language", ""), data.get("filename", ""))
+        # "previous": the earlier review of this file and what was done about each
+        # bug. With it, this is a re-review (only what's still wrong or new).
+        result = reviewer.review_code(code, data.get("language", ""), data.get("filename", ""),
+                                      previous=data.get("previous"))
     except reviewer.ReviewError as e:
         return jsonify(error=str(e)), 502
-    return jsonify(result.model_dump())
+    return jsonify(result if isinstance(result, dict) else result.model_dump())
 
 
 @app.post("/api/validate")
@@ -463,6 +488,44 @@ def run_test():
     except reviewer.ReviewError as e:
         return jsonify(error=str(e)), 502
     return jsonify(result)
+
+
+# ---------------- Learning layer (skills/learning-skill.md) ----------------
+
+@app.get("/learning")
+@login_required
+def learning_page():
+    """What the learning layer has learned: the fix approaches and every lesson."""
+    return render_template("learning.html", username=session["user"],
+                           approaches=learning.load_approaches(),
+                           lessons=learning.lessons(session["user"]),
+                           stats=learning.stats(session["user"]), kinds=learning.KINDS,
+                           skill_text=learning.skill_text())
+
+
+@app.post("/api/learning/feedback")
+@login_required
+def learning_feedback():
+    """You explained why a finding needs no fix: remember it as a lesson."""
+    data = json_body()
+    finding, reason = data.get("finding"), text_field(data, "reason").strip()
+    if not isinstance(finding, dict) or not reason:
+        return jsonify(error="Missing finding or reason."), 400
+    learning.record(session["user"], "not_needed", finding, "", reason, text_field(data, "language"))
+    return jsonify(ok=True)
+
+
+@app.post("/api/learning/forget")
+@login_required
+def learning_forget():
+    """Delete one lesson, or every lesson with {"all": true}."""
+    data = json_body()
+    if data.get("all") is True:
+        learning.forget_all(session["user"])
+        return jsonify(ok=True)
+    if not learning.forget(session["user"], text_field(data, "id")):
+        return jsonify(error="That lesson was not found."), 404
+    return jsonify(ok=True)
 
 
 @app.post("/api/github/scan")

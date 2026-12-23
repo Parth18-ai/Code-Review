@@ -19,6 +19,8 @@ from typing import Callable, Literal
 import requests
 from pydantic import BaseModel, Field, ValidationError
 
+import learning
+
 # Which AI to use: "claude" or "ollama". app.py sets these from its settings.
 AI = "claude"
 OLLAMA_MODEL = "qwen2.5-coder:7b"
@@ -32,6 +34,33 @@ TIMEOUT_SECONDS = 600  # big repo reviews can take a few minutes
 # The web app sets this to a function that saves each prompt and answer
 # (the "prompt log"). It gets one dict per request to Claude.
 prompt_logger: Callable[[dict], None] | None = None
+
+# The web app sets this to a function that returns the logged-in user's name
+# ("" if nobody is logged in). The learning layer keeps lessons per user.
+current_user: Callable[[], str] | None = None
+
+
+def _user() -> str:
+    try:
+        return (current_user() if current_user else "") or ""
+    except Exception:
+        return ""
+
+
+def _remember(kind: str, finding: dict, approach: str, detail: str, language: str) -> None:
+    """Save a lesson for the learning layer. A problem here never breaks a fix."""
+    try:
+        learning.record(_user(), kind, finding, approach, detail, language)
+    except Exception:
+        pass
+
+
+def _lessons_text(finding: dict | None, language: str, for_review: bool = False) -> str:
+    """The relevant past lessons as prompt text ('' if there are none)."""
+    try:
+        return learning.prompt_block(learning.relevant(_user(), finding, language), for_review)
+    except Exception:
+        return ""
 
 
 # ---------- The 10 review angles ----------
@@ -103,6 +132,33 @@ class Review(BaseModel):
     findings: list[Finding]
 
 
+# ---------- A re-review: the same file again, after fixes ----------
+
+class ReFinding(Finding):
+    # still_there    = an earlier bug that is still in the code (a fix didn't work, or it wasn't fixed yet)
+    # caused_by_fix  = a new problem that one of the applied fixes introduced
+    # missed_earlier = a real bug the earlier review didn't report
+    round_status: Literal["still_there", "caused_by_fix", "missed_earlier"]
+
+
+class PreviousCheck(BaseModel):
+    number: int             # the earlier bug's number, from the list we sent
+    verdict: Literal["fixed", "still_there"]
+    note: str               # what was checked, in one plain sentence
+
+
+class ReReview(BaseModel):
+    summary: str
+    parts: list[Part]
+    angles: list[AngleCheck] = Field(json_schema_extra={"minItems": 10, "maxItems": 10})
+    previous_checks: list[PreviousCheck]
+    findings: list[ReFinding]
+
+
+ROUND_LABELS = {"still_there": "Still there", "caused_by_fix": "Caused by a fix",
+                "missed_earlier": "Missed earlier"}
+
+
 class FixCheck(BaseModel):
     problem_is_real: bool   # False = a false alarm, no fix needed
     verdict: Literal["valid", "invalid"]
@@ -154,6 +210,29 @@ In `angles`, give exactly one entry per angle (1 to 10, in order): status
 and found nothing, or "not_applicable" if the code has nothing of that kind
 (e.g. no threads for angle 2). The note says in plain words what you checked.
 Set each finding's `angle` to the angle that found it."""
+
+
+RE_REVIEW_RULES = """
+
+THIS IS A RE-REVIEW. The same file was reviewed before and fixes were applied. You
+get the earlier bug list, with what was done about each bug. Don't start from zero:
+- For EVERY earlier bug marked FIXED, look at the current code and add one
+  previous_checks entry (number = that bug's number): verdict "fixed" if the problem
+  is really gone, "still_there" if it isn't. A bug that is still there is ALSO
+  reported as a finding with round_status "still_there".
+- Earlier bugs marked NOT NEEDED were judged by a person: don't report them again,
+  unless the reason given is clearly wrong for this code; then report it with
+  round_status "missed_earlier" and say why the reason doesn't hold.
+- Earlier bugs marked OPEN weren't handled yet: report them again only if they are
+  still in the code, with round_status "still_there".
+- A new problem that one of the fixes introduced: round_status "caused_by_fix".
+- A real bug the earlier review missed: round_status "missed_earlier", only for a
+  concrete defect with a situation where it goes wrong, never for style or an
+  optional improvement.
+- If every fix worked and nothing new is wrong, return an empty findings list. That
+  is the expected result of a good round of fixes."""
+
+RE_REVIEW_INSTRUCTIONS = REVIEW_INSTRUCTIONS + RE_REVIEW_RULES
 
 
 CHECK_INSTRUCTIONS = """You are a careful second reviewer. Your job is to catch
@@ -326,20 +405,98 @@ def tidy_angles(review: Review) -> Review:
     return review
 
 
-def _review(prompt: str, purpose: str, source: str) -> Review:
-    return tidy_angles(_ask_claude(prompt, Review, purpose=purpose, source=source))
+def _review(prompt: str, purpose: str, source: str, language: str = "",
+            schema=Review, system: str = REVIEW_INSTRUCTIONS):
+    # Learning layer: add lessons from past reviews, so fixes avoid known mistakes
+    # and past false alarms aren't reported again without good reason.
+    lessons = _lessons_text(None, language, for_review=True)
+    if lessons:
+        prompt = lessons + "\n\n" + prompt
+    return tidy_angles(_ask_claude(prompt, schema, system=system, purpose=purpose, source=source))
 
 
 # ---------- 1. Review pasted code ----------
 
-def review_code(code: str, language: str, filename: str = "") -> Review:
+def review_code(code: str, language: str, filename: str = "", previous: dict | None = None):
+    """Review one file. With `previous` (the earlier review of the same file and
+    what was done about each bug), it's a re-review: see re_review_code()."""
+    earlier = clean_previous(previous)
+    if earlier:
+        return re_review_code(code, language, filename, earlier)
     prompt = (
         f"Review this {language or 'code'} module"
         + (f" ({filename})" if filename else "")
         + ". Leave `file` empty in each finding.\n\n"
         + _with_line_numbers(code)
     )
-    return _review(prompt, purpose="Review code", source=filename or "Pasted code")
+    return _review(prompt, purpose="Review code", source=filename or "Pasted code", language=language)
+
+
+MAX_PREVIOUS = 60   # earlier bugs sent to a re-review
+
+
+def clean_previous(previous) -> dict | None:
+    """The earlier review sent by the browser, checked and trimmed, or None if
+    there's nothing usable (then a normal, fresh review is done)."""
+    if not isinstance(previous, dict) or not isinstance(previous.get("findings"), list):
+        return None
+    text = lambda v, n: " ".join(v.split())[:n] if isinstance(v, str) else ""
+    bugs = []
+    for f in previous["findings"][:MAX_PREVIOUS]:
+        if not isinstance(f, dict) or not text(f.get("title"), 200):
+            continue
+        outcome = f.get("outcome") if f.get("outcome") in ("fixed", "not_needed", "open") else "open"
+        bugs.append({"number": len(bugs) + 1, "title": text(f.get("title"), 200),
+                     "severity": text(f.get("severity"), 20), "category": text(f.get("category"), 30),
+                     "angle": f.get("angle") if isinstance(f.get("angle"), int) else 0,
+                     "line": f.get("line") if isinstance(f.get("line"), int) else 0,
+                     "explanation": text(f.get("explanation"), 400),
+                     "outcome": outcome, "reason": text(f.get("reason"), 300)})
+    if not bugs:
+        return None
+    round_no = previous.get("round") if isinstance(previous.get("round"), int) and previous["round"] > 0 else 1
+    return {"round": round_no, "findings": bugs}
+
+
+def re_review_code(code: str, language: str, filename: str, earlier: dict) -> dict:
+    """Review a file again after fixes. The AI gets the earlier bug list with what
+    was done about each one, checks that every fixed bug is really gone, skips the
+    bugs a person marked "not needed", and reports only what's still wrong, what a
+    fix broke, and real bugs the earlier review missed (each finding is labelled).
+    A fix that turns out not to have worked is saved as a lesson (learning layer)."""
+    marks = {"fixed": "FIXED", "open": "OPEN"}
+    lines = []
+    for b in earlier["findings"]:
+        mark = marks.get(b["outcome"]) or f"NOT NEEDED, reason: {b['reason'] or 'not given'}"
+        where = f" (line {b['line']})" if b["line"] else ""
+        lines.append(f"{b['number']}. [{mark}] [{b['severity'] or '?'}] {b['title']}{where}: {b['explanation']}")
+    prompt = (
+        f"Re-review this {language or 'code'} module"
+        + (f" ({filename})" if filename else "")
+        + f" after fixes. This is round {earlier['round'] + 1}. Leave `file` empty in each finding.\n\n"
+        f"EARLIER BUG LIST (round {earlier['round']}):\n" + "\n".join(lines)
+        + "\n\nTHE CODE NOW (line numbers are only for reference):\n" + _with_line_numbers(code)
+    )
+    result = _review(prompt, purpose="Re-review code", source=filename or "Pasted code",
+                     language=language, schema=ReReview, system=RE_REVIEW_INSTRUCTIONS)
+
+    # One check per earlier FIXED bug, in order; any the AI skipped say so.
+    given = {c.number: c for c in result.previous_checks}
+    checks = []
+    for b in earlier["findings"]:
+        if b["outcome"] != "fixed":
+            continue
+        c = given.get(b["number"])
+        checks.append({"number": b["number"], "title": b["title"],
+                       "verdict": c.verdict if c else "not_checked",
+                       "note": c.note if c else "The re-review didn't say."})
+        if c and c.verdict == "still_there":
+            _remember("fix_failed", b, "", "Re-review: the bug was still there after the fix. " + c.note,
+                      language)
+    out = result.model_dump()
+    out.update(previous_checks=checks, round=earlier["round"] + 1,
+               not_needed_skipped=sum(1 for b in earlier["findings"] if b["outcome"] == "not_needed"))
+    return out
 
 
 # ---------- 2. Review several files from a GitHub repo ----------
@@ -556,54 +713,90 @@ def _check_once(code: str, language: str, finding: dict, source: str) -> dict:
             "new_code": new_code if ok else None, "exact": exact}
 
 
-def _better_fix(code: str, finding: dict, why: str, source: str) -> BetterFix:
-    """Ask the AI for an improved fix, telling it exactly why the last one failed."""
+def improve_fix(code: str, finding: dict, why: str, source: str,
+                approach: dict | None = None, history: list[str] | None = None,
+                lessons: str = "") -> BetterFix:
+    """Ask the AI for a new fix, using the learning skill's next approach.
+    It is told exactly why the last attempt failed, every earlier failure
+    (history), and the relevant lessons from past fixes."""
     tried = [f"Replace:\n{f}\nWith:\n{r}" for f, r in finding_edits(finding) if f.strip()]
     prompt = (
         f"Problem: {finding.get('title')}\n{finding.get('explanation')}\n\n"
         "The fix that was tried:\n" + "\n---\n".join(tried) + "\n\n"
         f"Why it failed the check:\n{why}\n\n"
-        f"The code (line numbers are only for reference):\n{_with_line_numbers(code)}\n\n"
-        "Write a better, complete fix."
     )
+    if history and len(history) > 1:
+        prompt += "Every attempt so far failed, for these reasons (don't repeat any of them):\n" \
+                  + "\n".join(f"- {h}" for h in history) + "\n\n"
+    if approach:
+        prompt += (f"Use this approach ({approach['id']}, {approach['title']}): "
+                   f"{approach.get('approach', '')}\n{approach.get('instructions', '')}\n\n")
+    if lessons:
+        prompt += lessons + "\n\n"
+    prompt += (f"The code (line numbers are only for reference):\n{_with_line_numbers(code)}\n\n"
+               "Write a better, complete fix.")
+    label = f" ({approach['id']})" if approach else ""
     return _ask_claude(prompt, BetterFix, effort="high", system=FIX_INSTRUCTIONS,
-                       purpose=f"Improve fix: {finding.get('title')}", source=source)
+                       purpose=f"Improve fix{label}: {finding.get('title')}", source=source)
 
 
 def validate_fix(code: str, language: str, finding: dict, source: str = "") -> dict:
-    """Check a suggested fix. If it fails, ask the AI to repair it using the exact
-    reason it failed, and check again (up to MAX_ATTEMPTS times in total).
+    """Check a suggested fix. If it fails, the learning layer tries the next
+    approach from skills/learning-skill.md (smallest fix, then root-cause fix,
+    then safe defensive fix), giving it every reason the earlier attempts failed,
+    and checks again (up to MAX_ATTEMPTS times in total). Every result is saved
+    as a lesson, so similar problems are fixed better next time.
 
     Returns valid, checks, new_code, and:
     - fix: the final fix (the browser saves it, so "Apply fix" uses the repaired one)
-    - improved: notes on each automatic repair
+    - improved: notes on each automatic repair (with the approach used)
+    - approach: the approach that passed (or the last one tried)
     - not_a_bug: the reason, if the second review found the problem isn't real"""
+    approaches = learning.plan(_user(), finding, language)
+    lessons = _lessons_text(finding, language)
     current = dict(finding)
-    improved = []
+    improved, failures = [], []
+    approach = approaches[0]
     for attempt in range(1, MAX_ATTEMPTS + 1):
+        approach = approaches[min(attempt - 1, len(approaches) - 1)]
         try:
             result = _check_once(code, language, current, source)
         except ReviewError as e:
             result = {"valid": False, "checks": [{"name": "Second review", "ok": False,
                                                   "detail": str(e)}], "why": None}
-        if result["valid"] or result.get("not_a_bug") or not result.get("why"):
+        if result.get("not_a_bug"):
+            _remember("false_alarm", finding, approach["id"], result["not_a_bug"], language)
             break
+        if result["valid"]:
+            _remember("fix_worked", finding, approach["id"],
+                      improved[-1]["change"] if improved else "The first, smallest fix passed every check.",
+                      language)
+            break
+        if not result.get("why"):
+            break   # the AI couldn't answer: not the fix's fault, so no lesson
+        _remember("fix_failed", finding, approach["id"], result["why"], language)
+        failures.append(f"{approach['title']}: {result['why']}")
         if attempt == MAX_ATTEMPTS:
             break
+        upcoming = approaches[min(attempt, len(approaches) - 1)]
         try:
-            better = _better_fix(code, current, result["why"], source)
+            better = improve_fix(code, current, result["why"], source,
+                                 approach=upcoming, history=failures, lessons=lessons)
         except ReviewError:
             break
-        improved.append({"attempt": attempt, "failed_because": result["why"], "change": better.note})
+        improved.append({"attempt": attempt, "failed_because": result["why"], "change": better.note,
+                         "approach": upcoming["title"], "approach_id": upcoming["id"]})
         current.update(original_snippet=better.original_snippet,
                        suggested_fix=better.suggested_fix,
                        extra_edits=[e.model_dump() for e in better.extra_edits])
 
     checks = list(result["checks"])
     if improved:
+        tried = " → ".join([approaches[0]["title"]] + [i["approach"] for i in improved])
         checks.insert(0, {"name": "Fix improved automatically", "ok": True,
                           "detail": f"The first fix did not pass, so {ai_name()} rewrote it "
-                                    f"{len(improved)} time(s) using the checker's feedback. "
+                                    f"{len(improved)} time(s) using the checker's feedback "
+                                    f"(learning layer approaches: {tried}). "
                                     "Latest change: " + improved[-1]["change"]})
     fix = None
     if result["valid"]:
@@ -617,7 +810,7 @@ def validate_fix(code: str, language: str, finding: dict, source: str = "") -> d
                "extra_edits": current.get("extra_edits") or []}
     return {"valid": result["valid"], "checks": checks, "new_code": result.get("new_code"),
             "fix": fix, "improved": improved, "not_a_bug": result.get("not_a_bug"),
-            "attempts": len(improved) + 1}
+            "attempts": len(improved) + 1, "approach": approach["title"]}
 
 
 # ---------- Writing a test that reproduces a bug ----------

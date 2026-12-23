@@ -302,8 +302,44 @@ def _angles_part(angles, s) -> list:
     return out
 
 
+ROUND_LABELS = {"still_there": "Still there", "caused_by_fix": "Caused by a fix",
+                "missed_earlier": "Missed earlier"}
+CHECK_LABELS = {"fixed": ("Fixed", "#1a7f37"), "still_there": ("Still there", "#c62828"),
+                "not_checked": ("Not checked", "#666666")}
+
+
+def _round(e: dict) -> int:
+    return e.get("round") if isinstance(e.get("round"), int) and e["round"] > 0 else 1
+
+
+def _round_part(e: dict, s) -> list:
+    """A re-review: which round it is, and how each earlier fix held up."""
+    n = _round(e)
+    out = [Paragraph(f"Re-review: round {n}", s["h2"]),
+           Paragraph(f"This file was reviewed before. Round {n} was checked against round {n - 1}: "
+                     "each earlier fix was checked again, bugs marked \"fix not needed\" were not raised "
+                     "again, and only bugs that are still there, problems caused by a fix and real bugs "
+                     "missed earlier are listed as findings.", s["body"])]
+    checks = [c for c in e.get("previous_checks") or [] if isinstance(c, dict)]
+    if checks:
+        rows = [["#", "Earlier bug (fixed in the previous round)", "Result", "What was checked"]]
+        for c in checks:
+            label, color = CHECK_LABELS.get(c.get("verdict"), CHECK_LABELS["not_checked"])
+            rows.append([str(c.get("number") or ""), Paragraph(_p(c.get("title")), s["cell"]),
+                         Paragraph(f'<font color="{color}">{label}</font>', s["cell"]),
+                         Paragraph(_p(c.get("note")), s["cell"])])
+        out.append(_table(rows, [8 * mm, 62 * mm, 24 * mm, 80 * mm]))
+    if e.get("not_needed_skipped"):
+        out.append(Paragraph(f"{e['not_needed_skipped']} bug(s) marked \"fix not needed\" earlier were "
+                             "not raised again.", s["small"]))
+    if not e.get("findings"):
+        out.append(Paragraph("Every earlier fix held up and nothing new is wrong.", s["body"]))
+    return out
+
+
 def _entry_section(number: int, e: dict, s) -> list:
-    out = [Paragraph(f"File {number}: {_p(e.get('source'))}", s["h1"])]
+    title = f"File {number}: {_p(e.get('source'))}" + (f" (round {_round(e)})" if _round(e) > 1 else "")
+    out = [Paragraph(title, s["h1"])]
     if e.get("language"):
         out.append(Paragraph("Language: " + _p(e["language"]), s["small"]))
     if e.get("commits"):
@@ -317,6 +353,9 @@ def _entry_section(number: int, e: dict, s) -> list:
     for part in e.get("parts") or []:
         out.append(Paragraph(f"&bull; <b>{_p(part.get('name'))}</b>: {_p(part.get('purpose'))}",
                              s["body"]))
+
+    if _round(e) > 1:
+        out += _round_part(e, s)
 
     out += _angles_part(e.get("angles"), s)
 
@@ -373,8 +412,9 @@ def _findings_part(findings: list, s) -> list:
     rows = [["#", "Line", "Severity", "Finding", "Decision", "Test"]]
     for n, f in enumerate(findings, 1):
         label, color = _status(f)
+        tag = ROUND_LABELS.get(f.get("round_status"))
         rows.append([str(n), str(f.get("line") or "?"), _plain(f.get("severity", "")).upper(),
-                     Paragraph(_p(f.get("title")), s["cell"]),
+                     Paragraph((f"<b>[{tag}]</b> " if tag else "") + _p(f.get("title")), s["cell"]),
                      Paragraph(f'<font color="{color}">{_p(label)}</font>', s["cell"]),
                      _test_label(f)])
     out = [_table(rows, [8 * mm, 12 * mm, 18 * mm, 70 * mm, 38 * mm, 28 * mm])]
@@ -419,6 +459,8 @@ def _finding_block(n: int, f: dict, s) -> list:
                                   f"angle {f['angle']}: {angle}" if angle else ""] if x)
     if where:
         head.append(Paragraph(_p(where), s["small"]))
+    if ROUND_LABELS.get(f.get("round_status")):
+        head.append(Paragraph(f"Re-review: <b>{ROUND_LABELS[f['round_status']]}</b>", s["small"]))
     head.append(Paragraph(_p(f.get("explanation")), s["body"]))
     out = [KeepTogether(head)]
 
